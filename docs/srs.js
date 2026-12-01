@@ -66,6 +66,18 @@
     };
   }
 
+  /** A day number as YYYY-MM-DD (the server uses this to know whether today's cards are done). */
+  function dayString(T = today()) {
+    return new Date(T * DAY).toISOString().slice(0, 10);
+  }
+
+  /** Cards still to study today, both directions together (0 = the day is done). */
+  function leftToday(cards, perDay, T = today()) {
+    let n = 0;
+    for (const d of DIRS) { const k = counts(cards, d, perDay, T); n += k.left + k.due; }
+    return n;
+  }
+
   function shuffle(list) {
     const a = list.slice();
     for (let i = a.length - 1; i > 0; i--) {
@@ -138,5 +150,5 @@
     return out;
   }
 
-  g.SRS = { DIRS, today, eligible, stateOf, todayPlan, counts, buildQueue, nextIntervals, grade, formatInterval, mergeCard };
+  g.SRS = { DIRS, today, dayString, leftToday, eligible, stateOf, todayPlan, counts, buildQueue, nextIntervals, grade, formatInterval, mergeCard };
 })(self);

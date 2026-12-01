@@ -25,7 +25,7 @@ Works on Android, iPhone and PC · installable · works offline · no ads, no ac
 
 Also included:
 
-- 🔔 **Daily reminders** at the times you choose, for the words, the lesson and shadowing.
+- 🔔 **Daily reminders** at the times you choose, for the words, the lesson and shadowing. The word reminder repeats every hour until both card decks are done for the day (you can turn this off).
 - 🔄 **Sync** between your phone and computer.
 - 📚 **Word lists:** a 122-word N2 starter deck, plus JLPT N5–N1 lists you can add 50 words at a time.
 - 🌏 **English or Khmer** translations.

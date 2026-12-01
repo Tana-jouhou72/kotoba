@@ -63,71 +63,83 @@ function renderLessonSettings(box) {
     box.innerHTML = '<div class="stack"><span class="muted small">Connect the server above to get a new AI reading lesson each day.</span></div>';
     return;
   }
+  // Show the saved settings at once; if the server has different ones, re-draw (unless you already started editing).
+  let touched = false;
+  box.oninput = box.onclick = () => { touched = true; };
+  const fetching = loadLessonCfg();
+  if (lessonCfg) {
+    const shown = JSON.stringify(lessonCfg);
+    drawLessonSettings(box, lessonCfg);
+    fetching.then((cfg) => { if (!touched && box.isConnected && JSON.stringify(cfg) !== shown) drawLessonSettings(box, cfg); }).catch(() => {});
+    return;
+  }
   box.innerHTML = '<div class="stack"><span class="muted small"><span class="spinner"></span> Loading…</span></div>';
-  loadLessonCfg().then((cfg) => {
-    box.innerHTML = `
-      <div class="row">
-        <div class="lbl">New lesson every day<small>AI writes a ~15-minute casual-Japanese reading and sends a notification.</small></div>
-        <label class="switch"><input type="checkbox" id="lsOn" ${cfg.enabled ? 'checked' : ''} /><span></span></label>
-      </div>
-      <div class="row">
-        <div class="lbl">Days</div>
-        <div class="days" role="group" aria-label="Days">${DAY_LABELS.map(([d, l]) => `<button type="button" class="day ${cfg.days.includes(d) ? 'on' : ''}" data-day="${d}" aria-pressed="${cfg.days.includes(d)}">${l}</button>`).join('')}</div>
-      </div>
-      <div class="row">
-        <div class="lbl">Time</div>
-        <input type="time" id="lsTime" value="${esc(cfg.time)}" />
-      </div>
-      <div class="row">
-        <div class="lbl">Your Japanese level<small>Used for reading lessons and AI word examples.</small></div>
-        <select id="lsLevel">${['N3', 'N2', 'N1'].map((l) => `<option value="${l}" ${cfg.level === l ? 'selected' : ''}>${l}</option>`).join('')}</select>
-      </div>
-      <div class="row">
-        <div class="lbl">Translation language<small>For meanings, nuance, example translations and lessons written by AI.</small></div>
-        <select id="lsLang">
-          <option value="en" ${cfg.lang !== 'km' ? 'selected' : ''}>English</option>
-          <option value="km" ${cfg.lang === 'km' ? 'selected' : ''}>ខ្មែរ (Khmer)</option>
-        </select>
-      </div>
-      <div class="row">
-        <div class="lbl">JLPT word list<small>Shows a “＋ Add ${ADD_BATCH} words” button on the Study and Words screens. Tap it whenever you want more words; AI fills them in. Word lists: open-anki-jlpt-decks (MIT), based on Jonathan Waller's JLPT lists (tanos.co.uk, CC BY).</small></div>
-        <select id="lsAuto">
-          <option value="off" ${(cfg.autoLevel || 'off') === 'off' ? 'selected' : ''}>Off — I add my own words</option>
-          ${Object.entries(AUTO_COUNTS).map(([l, n]) => `<option value="${l}" ${cfg.autoLevel === l ? 'selected' : ''}>JLPT ${l} list (${n} words)</option>`).join('')}
-        </select>
-      </div>
-
-      <div class="stack">
-        <div class="btn-row"><button class="btn primary" id="lsSave">Save</button></div>
-        <span class="muted small">The notification goes to every device where the daily reminder is turned on.</span>
-      </div>`;
-    $$('.day', box).forEach((b) => (b.onclick = () => {
-      b.classList.toggle('on');
-      b.setAttribute('aria-pressed', b.classList.contains('on'));
-    }));
-    $('#lsSave', box).onclick = async () => {
-      const days = $$('.day.on', box).map((b) => +b.dataset.day);
-      try {
-        const r = await api('/lesson/settings', {
-          enabled: $('#lsOn', box).checked,
-          days,
-          time: $('#lsTime', box).value || '20:00',
-          level: $('#lsLevel', box).value,
-          lang: $('#lsLang', box).value,
-          autoLevel: $('#lsAuto', box).value,
-          tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo',
-        });
-        lessonCfg = r.settings;
-        settings.transLang = lessonCfg.lang || 'en';
-        settings.autoLevel = lessonCfg.autoLevel || 'off';
-        saveSettings();
-        if (settings.autoLevel !== 'off') loadList(settings.autoLevel).catch(() => {});
-        toast(lessonCfg.enabled ? `Saved — ${scheduleText(lessonCfg)}` : 'Saved — daily lessons are off');
-      } catch (e) { toast(oldWorkerMsg(e), 'err'); }
-    };
-  }).catch((e) => {
+  fetching.then((cfg) => drawLessonSettings(box, cfg)).catch((e) => {
     box.innerHTML = `<div class="stack"><span class="muted small">${esc(oldWorkerMsg(e))}</span></div>`;
   });
+}
+
+function drawLessonSettings(box, cfg) {
+  box.innerHTML = `
+    <div class="row">
+      <div class="lbl">New lesson every day<small>AI writes a ~15-minute casual-Japanese reading and sends a notification.</small></div>
+      <label class="switch"><input type="checkbox" id="lsOn" ${cfg.enabled ? 'checked' : ''} /><span></span></label>
+    </div>
+    <div class="row">
+      <div class="lbl">Days</div>
+      <div class="days" role="group" aria-label="Days">${DAY_LABELS.map(([d, l]) => `<button type="button" class="day ${cfg.days.includes(d) ? 'on' : ''}" data-day="${d}" aria-pressed="${cfg.days.includes(d)}">${l}</button>`).join('')}</div>
+    </div>
+    <div class="row">
+      <div class="lbl">Time</div>
+      <input type="time" id="lsTime" value="${esc(cfg.time)}" />
+    </div>
+    <div class="row">
+      <div class="lbl">Your Japanese level<small>Used for reading lessons and AI word examples.</small></div>
+      <select id="lsLevel">${['N3', 'N2', 'N1'].map((l) => `<option value="${l}" ${cfg.level === l ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    </div>
+    <div class="row">
+      <div class="lbl">Translation language<small>For meanings, nuance, example translations and lessons written by AI.</small></div>
+      <select id="lsLang">
+        <option value="en" ${cfg.lang !== 'km' ? 'selected' : ''}>English</option>
+        <option value="km" ${cfg.lang === 'km' ? 'selected' : ''}>ខ្មែរ (Khmer)</option>
+      </select>
+    </div>
+    <div class="row">
+      <div class="lbl">JLPT word list<small>Shows a “＋ Add ${ADD_BATCH} words” button on the Study and Words screens. Tap it whenever you want more words; AI fills them in. Word lists: open-anki-jlpt-decks (MIT), based on Jonathan Waller's JLPT lists (tanos.co.uk, CC BY).</small></div>
+      <select id="lsAuto">
+        <option value="off" ${(cfg.autoLevel || 'off') === 'off' ? 'selected' : ''}>Off — I add my own words</option>
+        ${Object.entries(AUTO_COUNTS).map(([l, n]) => `<option value="${l}" ${cfg.autoLevel === l ? 'selected' : ''}>JLPT ${l} list (${n} words)</option>`).join('')}
+      </select>
+    </div>
+
+    <div class="stack">
+      <div class="btn-row"><button class="btn primary" id="lsSave">Save</button></div>
+      <span class="muted small">The notification goes to every device where the daily reminder is turned on.</span>
+    </div>`;
+  $$('.day', box).forEach((b) => (b.onclick = () => {
+    b.classList.toggle('on');
+    b.setAttribute('aria-pressed', b.classList.contains('on'));
+  }));
+  $('#lsSave', box).onclick = async () => {
+    const days = $$('.day.on', box).map((b) => +b.dataset.day);
+    try {
+      const r = await api('/lesson/settings', {
+        enabled: $('#lsOn', box).checked,
+        days,
+        time: $('#lsTime', box).value || '20:00',
+        level: $('#lsLevel', box).value,
+        lang: $('#lsLang', box).value,
+        autoLevel: $('#lsAuto', box).value,
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo',
+      });
+      lessonCfg = r.settings;
+      settings.transLang = lessonCfg.lang || 'en';
+      settings.autoLevel = lessonCfg.autoLevel || 'off';
+      saveSettings();
+      if (settings.autoLevel !== 'off') loadList(settings.autoLevel).catch(() => {});
+      toast(lessonCfg.enabled ? `Saved — ${scheduleText(lessonCfg)}` : 'Saved — daily lessons are off');
+    } catch (e) { toast(oldWorkerMsg(e), 'err'); }
+  };
 }
 
 /* ---------- Read tab ---------- */

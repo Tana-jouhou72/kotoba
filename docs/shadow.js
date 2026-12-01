@@ -11,6 +11,7 @@ let shTx = null;         // the current video's transcript, once loaded: { id, l
 const AWAY_KEY = 'kotoba-shadow-away'; // set when you open the video in the YouTube app
 const POS_KEY = 'kotoba-shadow-pos';
 const SEND_EVERY_MS = 60000; // while playing, the server copy of your position is updated about once a minute
+const CACHE_KEY = 'kotoba-shadow-cache'; // the last answer from the server, so the tab opens at once
 
 /* ---------- small helpers ---------- */
 const tzName = () => Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo';
@@ -44,6 +45,12 @@ function resumePos(c) {
   const loc = localPos(c.id);
   if (loc && loc.t > (c.updatedAt || 0)) return loc.pos;
   return c.pos || 0;
+}
+function readShadowCache() {
+  try { return JSON.parse(localStorage.getItem(CACHE_KEY) || 'null'); } catch { return null; }
+}
+function saveShadowCache(r) {
+  try { localStorage.setItem(CACHE_KEY, JSON.stringify(r)); } catch {}
 }
 function shadowSchedule(cfg) {
   if (!cfg || !cfg.enabled) return 'Shadowing reminder is off';
@@ -194,6 +201,28 @@ function renderShadow() {
       <div class="panel"><h2>Connect the server first</h2><p class="muted small">Your playlist is read by your server. Add your Worker URL and password in Settings.</p><a class="btn" href="#/settings">Open settings</a></div>`;
     return;
   }
+  // Today's video is usually already known: show it at once, then check with the server in the background.
+  const cached = shadowData || readShadowCache();
+  if (cached && cached.date === shadowToday() && cached.current && cached.settings && cached.settings.playlist) {
+    shadowData = cached;
+    drawShadow();
+    api('/shadow?tz=' + encodeURIComponent(tzName())).then((r) => {
+      saveShadowCache(r);
+      shadowCfgCache = r.settings;
+      if (route().name !== 'shadow' || !$('#shadowRoot')) { shadowData = r; return; }
+      const cur = shadowData.current;
+      const moved = r.current && Math.abs(resumePos(r.current) - resumePos(cur)) > 5 && !(yt && yt.playing); // watched on another device
+      if (!r.current || r.current.id !== cur.id || r.settings.playlist !== shadowData.settings.playlist || r.date !== shadowData.date || moved) {
+        shadowData = r;
+        drawShadow();
+      } else {
+        shadowData = r;
+        drawShadowStatus();
+        drawShadowHistory();
+      }
+    }).catch(() => {}); // offline: keep showing the saved video
+    return;
+  }
   view().innerHTML = `
     <div class="hello"><h1>話す</h1><p>Shadowing — listen, then speak along with the speaker.</p></div>
     <div class="panel muted small"><span class="spinner"></span> Getting today's video…</div>`;
@@ -201,6 +230,7 @@ function renderShadow() {
     .then((r) => {
       shadowData = r;
       shadowCfgCache = r.settings;
+      saveShadowCache(r);
       if (route().name === 'shadow') drawShadow();
     })
     .catch((e) => {
@@ -377,6 +407,7 @@ async function skipVideo() {
     destroyPlayer();
     const r = await api('/shadow/skip', { id: c.id, tz: tzName() });
     shadowData = r;
+    saveShadowCache(r);
     try { localStorage.removeItem(POS_KEY); } catch {}
     drawShadow();
   } catch (e) {
@@ -688,6 +719,7 @@ function renderShadowSettings(box) {
         });
         shadowCfgCache = res.settings;
         shadowData = null;
+        try { localStorage.removeItem(CACHE_KEY); } catch {}
         toast(res.settings.playlist
           ? `Saved — ${res.count} videos in your playlist${res.settings.enabled ? ` · ${shadowSchedule(res.settings)}` : ''}`
           : 'Saved');

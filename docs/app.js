@@ -14,19 +14,25 @@ const ICON = {
   speak: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9 9 0 0 1 0 13"/></svg>',
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
   edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
 };
 
 /* ---------- settings (per device) ---------- */
 const SETTINGS_KEY = 'kotoba-settings';
-const DEFAULTS = { workerUrl: '', password: '', newPerDay: 10, notifyTime: '20:00', pushOn: false, theme: 'auto', english: 'show', transLang: 'en', autoLevel: 'off', lastSync: 0 };
+const DEFAULTS = { workerUrl: '', password: '', newPerDay: 10, notifyTime: '20:00', pushOn: false, pushRepeat: true, theme: 'auto', english: 'show', transLang: 'en', autoLevel: 'off', lastSync: 0 };
 function loadSettings() {
   try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') }; }
   catch { return { ...DEFAULTS }; }
 }
 let settings = loadSettings();
+let savedServer = null;
 function saveSettings() {
   try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { /* storage unavailable */ }
   KDB.setKV('newPerDay', settings.newPerDay).catch(() => {});
+  // The service worker can't read localStorage. It needs the server to stop the hourly reminder when the day is done.
+  const server = settings.workerUrl ? { url: settings.workerUrl, password: settings.password } : null;
+  const key = JSON.stringify(server);
+  if (key !== savedServer) { savedServer = key; KDB.setKV('server', server).catch(() => {}); }
 }
 function applyTheme() {
   if (settings.theme === 'auto') document.documentElement.removeAttribute('data-theme');
@@ -35,17 +41,47 @@ function applyTheme() {
 
 /* ---------- data ---------- */
 let cards = [];
+let cardPos = new Map(); // id -> position in `cards`
 const live = () => cards.filter((c) => !c.deleted);
-async function reload() { cards = await KDB.all(); }
-async function saveCards(list, { sync = true } = {}) {
+const getCard = (id) => { const i = cardPos.get(id); return i === undefined ? null : cards[i]; };
+async function reload() {
+  cards = await KDB.all();
+  cardPos = new Map(cards.map((c, i) => [c.id, i]));
+}
+
+/* Sync bookkeeping, saved in IndexedDB together with the cards:
+   dirty = cards changed on this device that the server hasn't seen yet,
+   since = the server's clock at the last sync (only cards changed after it are downloaded). */
+const syncState = { since: 0, lastFull: 0 };
+const dirty = new Map(); // id -> change number
+let dirtySeq = 0;
+const syncRecord = () => ({ since: syncState.since, lastFull: syncState.lastFull, dirty: [...dirty.keys()] });
+async function loadSyncState() {
+  const s = await KDB.getKV('sync').catch(() => null);
+  if (!s) return;
+  syncState.since = s.since || 0;
+  syncState.lastFull = s.lastFull || 0;
+  for (const id of s.dirty || []) dirty.set(id, ++dirtySeq);
+}
+
+/** Saves cards. The in-memory list is updated at once, so the screen never waits for the disk.
+ *  local = a change made on this device (it will be uploaded); false for cards that came from the server. */
+async function saveCards(list, { sync = true, local = true } = {}) {
   if (!list.length) return;
-  await KDB.putMany(list);
-  const idx = new Map(cards.map((c, i) => [c.id, i]));
   for (const c of list) {
-    if (idx.has(c.id)) cards[idx.get(c.id)] = c;
-    else cards.push(c);
+    const i = cardPos.get(c.id);
+    if (i === undefined) { cardPos.set(c.id, cards.length); cards.push(c); } else cards[i] = c;
+    if (local) dirty.set(c.id, ++dirtySeq);
   }
+  await KDB.putMany(list, local ? { sync: syncRecord() } : null);
   if (sync) scheduleSync();
+}
+/** Re-draws the screen after cards changed, but only on screens that show cards (never interrupts a lesson or video). */
+function refreshCardViews() {
+  if (session) return;
+  const n = route().name;
+  if (n === 'words' && $('#wordResults')) return redrawWords();
+  if (n === 'home' || n === 'words') render();
 }
 /* Merge duplicate words (e.g. the starter deck loaded on two devices).
    The keeper is chosen the same way on every device (smallest id), so devices never delete each other's copy. */
@@ -117,7 +153,7 @@ async function addListWords(n = ADD_BATCH) {
     if (!add.length) { toast(`You already have every word from the JLPT ${lvl} list.`); return 0; }
     await saveCards(add);
     toast(`Added ${add.length} words from the JLPT ${lvl} list`);
-    if (!session) render();
+    refreshCardViews();
     if (settings.workerUrl) runEnrich(add); // fill them in with AI (8 words per request)
     return add.length;
   } catch (e) {
@@ -290,12 +326,14 @@ async function loadStarter() {
 async function api(path, body) {
   if (!settings.workerUrl) throw new Error('Add your Worker URL in Settings first.');
   const url = settings.workerUrl.trim().replace(/\/+$/, '') + path;
+  const payload = body ? JSON.stringify(body) : undefined;
   let res;
   try {
     res = await fetch(url, {
       method: body ? 'POST' : 'GET',
       headers: { Authorization: 'Bearer ' + settings.password, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      body: body ? JSON.stringify(body) : undefined,
+      body: payload,
+      keepalive: !!payload && payload.length < 60000, // small requests survive the app closing
     });
   } catch {
     throw new Error(navigator.onLine ? 'Could not reach the Worker. Check the URL.' : 'You are offline.');
@@ -312,29 +350,49 @@ function scheduleSync(delay = 4000) {
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => syncNow(true), delay);
 }
+/** How many cards are still to study today. The server uses it for the hourly reminder. */
+const studyStatus = () => ({ day: SRS.dayString(), left: SRS.leftToday(live(), perDay()) });
+const FULL_SYNC_EVERY = 24 * 3600000; // once a day everything is compared, just in case
+
 async function syncNow(quiet = false) {
   if (!settings.workerUrl) { if (!quiet) toast('Set up the server in Settings to sync.'); return; }
   if (syncing) { syncAgain = true; return; }
   syncing = true;
   setSyncState('busy');
   try {
-    const { cards: merged } = await api('/sync', { cards });
-    await reload();
-    const local = new Map(cards.map((c) => [c.id, c]));
+    // Usually only the cards changed on this device go up, and only cards changed elsewhere come down.
+    const full = !syncState.since || Date.now() - syncState.lastFull > FULL_SYNC_EVERY;
+    const sent = [...dirty];
+    const study = studyStatus();
+    const r = await api('/sync', {
+      cards: full ? cards : sent.map(([id]) => getCard(id)).filter(Boolean),
+      since: full ? 0 : syncState.since,
+      study,
+    });
     const changed = [];
-    for (const m of merged) {
-      const loc = local.get(m.id);
+    for (const raw of r.cards || []) {
+      const { sv, ...m } = raw; // sv = the server's change time; not kept on the device
+      const loc = getCard(m.id);
       const mc = SRS.mergeCard(loc, m);
       if (!loc || JSON.stringify(mc) !== JSON.stringify(loc)) changed.push(mc);
     }
-    if (changed.length) await saveCards(changed, { sync: false });
+    for (const [id, seq] of sent) if (dirty.get(id) === seq) dirty.delete(id); // unless it changed again meanwhile
+    if (r.now) { // an older Worker has no "now": then every sync stays a full one, like before
+      syncState.since = r.now;
+      if (full) syncState.lastFull = Date.now();
+    }
+    if (changed.length) await saveCards(changed, { sync: false, local: false });
+    KDB.setKV('sync', syncRecord()).catch(() => {});
     const deduped = (await dedupeWords()) + (await addJapaneseFromStarter());
     if (deduped) scheduleSync(1500);
+    // The status above was counted before the other device's progress arrived: correct it if that changed it.
+    const after = studyStatus();
+    if (r.now && (after.left !== study.left || after.day !== study.day)) api('/study/status', after).catch(() => {});
     settings.lastSync = Date.now();
     saveSettings();
     setSyncState('ok');
     if (!quiet) toast('Synced');
-    if ((changed.length || deduped) && !session) render();
+    if (changed.length || deduped) refreshCardViews();
   } catch (e) {
     setSyncState('err');
     if (!quiet) toast(e.message, 'err');
@@ -382,7 +440,7 @@ async function runEnrich(list) {
   const t = toast(`✦ Filling in 0 / ${list.length}…`, '', 0);
   try {
     for (let i = 0; i < list.length; i += size) {
-      const batch = list.slice(i, i + size).map((c) => cards.find((x) => x.id === c.id) || c);
+      const batch = list.slice(i, i + size).map((c) => getCard(c.id) || c);
       for (let tries = 0; ; tries++) {
         try { await enrichBatch(batch); break; } catch (e) {
           // Google's servers are often briefly overloaded: wait and try the same batch again
@@ -395,7 +453,7 @@ async function runEnrich(list) {
       }
       done += batch.length;
       t.textContent = `✦ Filling in ${done} / ${list.length}…`;
-      if (!session) render();
+      refreshCardViews();
       if (i + size < list.length) await sleep(4500); // stay under free-tier per-minute limits
     }
     toast(`✦ Done — ${done} word${done === 1 ? "" : "s"} filled in`);
@@ -404,7 +462,7 @@ async function runEnrich(list) {
   } finally {
     t.remove();
     enriching = false;
-    if (!session) render();
+    refreshCardViews();
   }
 }
 
@@ -506,8 +564,17 @@ function route() {
   return { name: name || 'home', arg };
 }
 
+let shownRoute = '';
 function render() {
   const r = route();
+  const key = r.name + '/' + (r.arg || '');
+  if (key !== shownRoute) { // a different screen: a short fade-in (not on re-draws of the same screen)
+    shownRoute = key;
+    const v = view();
+    v.classList.remove('enter');
+    void v.offsetWidth;
+    v.classList.add('enter');
+  }
   document.body.classList.toggle('in-session', r.name === 'study');
   $$('.tabbar a').forEach((a) => a.classList.toggle('active', a.dataset.tab === (r.name === 'study' ? 'home' : r.name)));
   if (r.name !== 'study' && session) endSession(false);
@@ -522,12 +589,25 @@ function render() {
 }
 
 /* Home */
+/** Today's progress in one direction: today's words done + older words already reviewed today, against what's left. */
+function dayProgress(all, dir) {
+  const k = SRS.counts(all, dir, perDay());
+  const T = SRS.today();
+  let reviewed = 0;
+  for (const c of all) {
+    const st = SRS.stateOf(c, dir);
+    if (st && st.t && st.intro !== T && st.due > T && SRS.today(st.t) === T) reviewed++;
+  }
+  const done = k.done + reviewed;
+  const total = done + k.left + k.due;
+  return { k, done, total, left: k.left + k.due, pct: total ? Math.round((done / total) * 100) : 100 };
+}
 function renderHome() {
   const all = live();
   if (!all.length) {
     view().innerHTML = `
-      <div class="panel empty">
-        <div class="big">言葉</div>
+      <div class="panel empty hero-empty">
+        <div class="big" lang="ja">言葉</div>
         <h2>No words yet</h2>
         <p class="muted">Load the starter deck made from your word list, or add your own.</p>
         <div class="btn-row" style="justify-content:center">
@@ -544,39 +624,50 @@ function renderHome() {
   }
   const T = SRS.today();
   const studiedToday = all.filter((c) => SRS.DIRS.some((d) => c.srs?.[d]?.t && SRS.today(c.srs[d].t) === T)).length;
+  const prog = { jp: dayProgress(all, 'jp'), en: dayProgress(all, 'en') };
+  const doneAll = prog.jp.done + prog.en.done;
+  const totalAll = prog.jp.total + prog.en.total;
+  const leftAll = prog.jp.left + prog.en.left;
+  const pct = totalAll ? Math.round((doneAll / totalAll) * 100) : 100;
+  const dateLabel = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
   const deck = (dir, a, b) => {
-    const k = SRS.counts(all, dir, perDay());
-    const toStudy = k.left + k.due;
+    const { k, pct: p, left } = prog[dir];
     let action;
-    if (toStudy) action = `<a class="btn primary block" href="#/study/${dir}">${k.done ? 'Continue' : 'Start'} · ${toStudy} card${toStudy > 1 ? 's' : ''} left</a>`;
-    else if (k.total) action = `<div class="muted small">Today's words done ✓</div><a class="btn block" href="#/study/${dir}">Practice today's ${k.total} words again</a>`;
-    else action = '<span class="muted">No words left to learn — add more!</span>';
+    if (left) action = `<a class="btn primary block" href="#/study/${dir}">${k.done ? 'Continue' : 'Start'} · ${left} card${left > 1 ? 's' : ''} left</a>`;
+    else if (k.total) action = `<div class="deck-done">✓ Today's words done</div><a class="btn block" href="#/study/${dir}">Practice today's ${k.total} words again</a>`;
+    else action = '<span class="muted small">No words left to learn — add more!</span>';
     return `
-      <div class="deck">
+      <div class="deck ${left ? '' : 'is-done'}">
         <div class="deck-head">
           <div class="deck-title">${a}<span class="arrow">→</span>${b}</div>
           <div class="deck-sub">${dir === 'jp' ? 'See the word, recall the meaning' : 'See the meaning, recall the word'}</div>
         </div>
         <div class="deck-stats">
           <div class="stat new"><b>${k.done}<small>/${k.total}</small></b><span>today's words</span></div>
-          ${k.due ? `<div class="stat due"><b>${k.due}</b><span>older words to review</span></div>` : ''}
+          ${k.due ? `<div class="stat due"><b>${k.due}</b><span>to review</span></div>` : ''}
         </div>
+        <div class="meter" role="progressbar" aria-label="Today's progress" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${p}%"></i></div>
         ${action}
       </div>`;
   };
   const missing = all.filter((c) => !hasAI(c)).length;
   view().innerHTML = `
-    <div class="hello">
-      <h1>${greeting()}</h1>
-      <p>${all.length} words · ${studiedToday} studied today</p>
-    </div>
+    <section class="today ${leftAll ? '' : 'all-done'}">
+      <div class="today-text">
+        <div class="eyebrow">${esc(dateLabel)}</div>
+        <h1 lang="ja">${greeting()}</h1>
+        <p>${leftAll ? `<b>${leftAll}</b> card${leftAll > 1 ? 's' : ''} left today` : totalAll ? 'All done for today — お疲れさま！' : 'Nothing to study today'}</p>
+        <p class="muted small">${all.length} words · ${studiedToday} studied today</p>
+      </div>
+      <div class="ring" style="--p:${pct}" role="img" aria-label="${pct}% of today's cards done"><span>${leftAll ? `${pct}<small>%</small>` : '✓'}</span></div>
+    </section>
     <div class="deck-grid">
       ${deck('jp', '日本語', trName())}
       ${deck('en', trName(), '日本語')}
     </div>
     ${wordStatsHTML()}
-    ${missing && settings.workerUrl && !enriching ? `<div class="panel"><h2>${missing} words need explanations</h2><p class="muted small">AI can fill in the Japanese 意味 &amp; ニュアンス, the ${isKm() ? 'Khmer' : 'English'} nuance and two example sentences.</p><button class="btn" id="fillAll">✦ Fill in with AI</button></div>` : ''}
-    ${!settings.workerUrl ? `<div class="panel"><h2>Finish setup</h2><p class="muted small">Connect your free server to get daily notifications, AI examples, and sync between your phone and PC.</p><a class="btn" href="#/settings">Open settings</a></div>` : ''}
+    ${missing && settings.workerUrl && !enriching ? `<div class="panel tip"><div><h2>${missing} words need explanations</h2><p class="muted small">AI can fill in the Japanese 意味 &amp; ニュアンス, the ${isKm() ? 'Khmer' : 'English'} nuance and two example sentences.</p></div><button class="btn" id="fillAll">✦ Fill in with AI</button></div>` : ''}
+    ${!settings.workerUrl ? `<div class="panel tip"><div><h2>Finish setup</h2><p class="muted small">Connect your free server to get daily notifications, AI examples, and sync between your phone and PC.</p></div><a class="btn" href="#/settings">Open settings</a></div>` : ''}
     <div class="home-foot">
       <button class="btn" id="addBtn">＋ Add word</button>
       <button class="btn ghost" id="bulkBtn">Paste many</button>
@@ -606,8 +697,7 @@ function endSession(goHome = true) {
 }
 function currentCard() {
   if (!session) return null;
-  const id = session.queue[session.pos];
-  return cards.find((c) => c.id === id) || null;
+  return getCard(session.queue[session.pos]);
 }
 function renderSession() {
   const s = session;
@@ -618,6 +708,8 @@ function renderSession() {
   const ivls = SRS.nextIntervals(st);
   const pct = s.total ? Math.min(100, Math.round((s.pos / s.queue.length) * 100)) : 0;
   const remaining = s.queue.length - s.pos;
+  const fresh = s.shown !== s.pos; // a new card (not just the answer of the same card): slide it in
+  s.shown = s.pos;
   let front;
   if (s.dir === 'jp') {
     front = `<div class="big-word" lang="ja">${esc(c.word)}</div>`;
@@ -633,7 +725,7 @@ function renderSession() {
         <div class="progress"><i style="width:${pct}%"></i></div>
         <div class="session-count">${remaining} left</div>
       </div>
-      <div class="flash" id="flash">
+      <div class="flash ${s.revealed ? 'is-back' : 'is-front'} ${fresh ? 'card-in' : ''}" id="flash">
         <span class="tag ${isNew ? 'new' : ''}">${s.mode === 'practice' ? 'Practice' : isNew ? 'New' : SRS.stateOf(c, s.dir).intro === SRS.today() ? 'Today' : 'Review'} · ${s.dir === 'jp' ? `日→${isKm() ? 'ខ្មែរ' : '英'}` : `${isKm() ? 'ខ្មែរ' : '英'}→日`}</span>
         ${s.revealed ? detailHTML(c) : `<div class="front">${front}<div class="tap-hint">Tap to show answer</div></div>`}
       </div>
@@ -651,7 +743,7 @@ function renderSession() {
           </div>` : `
           <div class="btn-row">
             ${s.dir === 'en' ? `<button class="btn" id="hintBtn" ${s.hint >= (c.reading || c.word).length ? 'disabled' : ''}>Hint</button>` : ''}
-            <button class="btn primary" id="showBtn" style="flex:1">Show answer <span class="kbd">· Space</span></button>
+            <button class="btn primary big" id="showBtn" style="flex:1">Show answer <span class="kbd">· Space</span></button>
           </div>`}
       </div>
     </div>`;
@@ -678,7 +770,8 @@ async function answer(g) {
   if (!s || !c || !s.revealed) return;
   if (s.mode !== 'practice') { // practice rounds never change the schedule
     const updated = { ...c, srs: { ...(c.srs || {}), [s.dir]: SRS.grade(SRS.stateOf(c, s.dir), g) } };
-    await saveCards([updated], { sync: false });
+    // not awaited: the next card shows at once while the answer is saved in the background
+    saveCards([updated], { sync: false }).catch((e) => toast('Could not save: ' + e.message, 'err'));
   }
   s.reviewed++;
   if (g === 'again') {
@@ -724,20 +817,43 @@ function statusChip(c) {
   return `<span class="chip">in ${SRS.formatInterval(d)}</span>`;
 }
 function renderWords() {
-  const q = wordFilter.trim().toLowerCase();
-  const all = live().sort((a, b) => (b.order ?? 0) - (a.order ?? 0));
-  const list = q ? all.filter((c) => [c.word, c.reading, c.meaning, c.meaningJa, c.note].some((v) => (v || '').toLowerCase().includes(q))) : all;
-  const missing = all.filter((c) => !hasAI(c));
   view().innerHTML = `
     <div class="words-head">
-      <input class="search" id="search" type="search" placeholder="Search words, readings, meanings" value="${esc(wordFilter)}" lang="ja" />
+      <label class="search-wrap" aria-label="Search">${ICON.search}<input class="search" id="search" type="search" placeholder="Search words, readings, meanings" value="${esc(wordFilter)}" lang="ja" autocomplete="off" /></label>
       <button class="btn primary" id="addBtn">＋ Add</button>
       <button class="btn" id="bulkBtn">Paste many</button>
     </div>
-    ${q ? '' : wordStatsHTML()}
+    <div id="wordStats"></div>
+    <div id="wordResults"></div>`;
+  redrawWords();
+  const search = $('#search');
+  let timer = null;
+  search.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { wordFilter = search.value; wordLimit = 200; redrawWords(); }, 120);
+  };
+  $('#addBtn').onclick = () => openEditor(null);
+  $('#bulkBtn').onclick = openBulk;
+  $('#wordResults').onclick = (e) => {
+    if (e.target.closest('#fillAll')) return runEnrich(live().filter((c) => !hasAI(c)));
+    if (e.target.closest('#moreRows')) { wordLimit += 300; return redrawWords(); }
+    const row = e.target.closest('.word-row');
+    if (row) openEditor(getCard(row.dataset.id));
+  };
+}
+/** Re-draws only the word counts and the list (keeps the search box and its keyboard). */
+function redrawWords() {
+  const box = $('#wordResults');
+  if (!box) return;
+  const q = wordFilter.trim().toLowerCase();
+  const all = live().sort((a, b) => (b.order ?? 0) - (a.order ?? 0));
+  const list = q ? all.filter((c) => [c.word, c.reading, c.meaning, c.meaningJa, c.note].some((v) => (v || '').toLowerCase().includes(q))) : all;
+  const missing = all.reduce((n, c) => n + (hasAI(c) ? 0 : 1), 0);
+  $('#wordStats').innerHTML = q ? '' : wordStatsHTML();
+  box.innerHTML = `
     <div class="list-meta">
       <span>${list.length} of ${all.length} words · newest first</span>
-      ${missing.length ? `<button class="btn sm" id="fillAll" ${settings.workerUrl ? '' : 'disabled title="Set up the server first"'}>✦ Fill ${missing.length} with AI</button>` : ''}
+      ${missing ? `<button class="btn sm" id="fillAll" ${settings.workerUrl && !enriching ? '' : 'disabled title="Set up the server first"'}>✦ Fill ${missing} with AI</button>` : ''}
     </div>
     ${list.length ? `<ul class="word-list">${list.slice(0, wordLimit).map((c) => `
       <li class="word-row" data-id="${esc(c.id)}">
@@ -746,23 +862,6 @@ function renderWords() {
         <div class="m">${esc(c.meaning || c.note || '—')}</div>
       </li>`).join('')}</ul>` : `<div class="panel empty"><p class="muted">${all.length ? 'No matches.' : 'No words yet.'}</p></div>`}
     ${list.length > wordLimit ? `<div style="text-align:center;margin-top:12px"><button class="btn" id="moreRows">Show more</button></div>` : ''}`;
-  const search = $('#search');
-  search.oninput = () => {
-    wordFilter = search.value;
-    wordLimit = 200;
-    const pos = search.selectionStart;
-    renderWords();
-    const s2 = $('#search');
-    s2.focus();
-    try { s2.setSelectionRange(pos, pos); } catch {}
-  };
-  $('#addBtn').onclick = () => openEditor(null);
-  $('#bulkBtn').onclick = openBulk;
-  const fill = $('#fillAll');
-  if (fill) fill.onclick = () => runEnrich(missing);
-  const more = $('#moreRows');
-  if (more) more.onclick = () => { wordLimit += 300; renderWords(); };
-  $$('.word-row').forEach((row) => (row.onclick = () => openEditor(cards.find((c) => c.id === row.dataset.id))));
 }
 
 /* Settings */
@@ -812,6 +911,10 @@ function renderSettings() {
           <div class="lbl">Reminder time<small>${settings.pushOn ? 'On for this device' : 'Off on this device'}</small></div>
           <input type="time" id="notifyTime" value="${esc(settings.notifyTime)}" />
         </div>
+        <div class="row">
+          <div class="lbl">Keep reminding every hour<small>Until today's 日→英 and 英→日 cards are both done (no reminders after midnight).</small></div>
+          <label class="switch"><input type="checkbox" id="pushRepeat" ${settings.pushRepeat !== false ? 'checked' : ''} /><span></span></label>
+        </div>
         <div class="stack">
           <div class="btn-row">
             <button class="btn primary" id="pushOn" ${settings.workerUrl ? '' : 'disabled'}>${settings.pushOn ? 'Update reminder' : 'Turn on reminder'}</button>
@@ -858,10 +961,20 @@ function renderSettings() {
   $('#syncBtn').onclick = () => syncNow(false).then(renderSettings);
   const nt = $('#notifyTime');
   if (nt) nt.onchange = () => { settings.notifyTime = nt.value || '20:00'; saveSettings(); };
+  const rp = $('#pushRepeat');
+  if (rp) rp.onchange = async () => {
+    settings.pushRepeat = rp.checked;
+    saveSettings();
+    if (!settings.pushOn) return;
+    try {
+      await enablePush();
+      toast(rp.checked ? 'Reminders repeat every hour until today\'s cards are done' : `One reminder a day at ${settings.notifyTime}`);
+    } catch (e) { toast(e.message, 'err'); }
+  };
   const on = $('#pushOn');
   if (on) on.onclick = async () => {
     on.disabled = true;
-    try { await enablePush(); toast(`Reminder set for ${settings.notifyTime} every day`); }
+    try { await enablePush(); toast(`Reminder set for ${settings.notifyTime} every day${settings.pushRepeat !== false ? ', then hourly until done' : ''}`); }
     catch (e) { toast(e.message, 'err'); }
     renderSettings();
   };
@@ -895,8 +1008,10 @@ async function enablePush() {
     subscription: sub.toJSON(),
     time: settings.notifyTime,
     tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'Asia/Tokyo',
+    repeat: settings.pushRepeat !== false,
   });
   settings.vapidKey = publicKey;
+  scheduleSync(300); // tell the server how many cards are left today
   settings.pushOn = true;
   saveSettings();
 }
@@ -1047,7 +1162,7 @@ document.addEventListener('click', (e) => {
     e.stopPropagation();
     al.disabled = true;
     al.innerHTML = '<span class="spinner"></span> Adding…';
-    addListWords().then(() => { if (!session) render(); });
+    addListWords().then(refreshCardViews);
     return;
   }
   const et = e.target.closest('[data-en-toggle]');
@@ -1059,11 +1174,11 @@ document.addEventListener('click', (e) => {
     return;
   }
   const ed = e.target.closest('[data-edit]');
-  if (ed) { e.stopPropagation(); openEditor(cards.find((c) => c.id === ed.dataset.edit)); return; }
+  if (ed) { e.stopPropagation(); openEditor(getCard(ed.dataset.edit)); return; }
   const ai = e.target.closest('[data-ai]');
   if (ai) {
     e.stopPropagation();
-    const c = cards.find((x) => x.id === ai.dataset.ai);
+    const c = getCard(ai.dataset.ai);
     if (!settings.workerUrl) return toast('Set up the server in Settings to use AI.', 'err');
     ai.disabled = true;
     ai.innerHTML = '<span class="spinner"></span>';
@@ -1094,12 +1209,25 @@ $('#fileInput').onchange = async (e) => {
 window.addEventListener('hashchange', render);
 window.addEventListener('online', () => scheduleSync(1000));
 document.addEventListener('visibilitychange', async () => {
-  if (document.visibilityState === 'visible') {
-    scheduleSync(500);
-    if (await applyPendingOpen()) return; // the hash change renders the right tab
-    if (!session) render();
+  if (document.visibilityState === 'hidden') {
+    if (dirty.size && settings.workerUrl) { clearTimeout(syncTimer); syncNow(true); } // send today's answers before the app sleeps
+    return;
   }
+  if (swUpdated && !session && !(typeof yt !== 'undefined' && yt)) return location.reload(); // a new version was installed
+  scheduleSync(500);
+  if (await applyPendingOpen()) return; // the hash change renders the right tab
+  if (session) return;
+  const r = route();
+  // home/words: a new day may have started; never re-draw an open lesson or the settings form
+  if (r.name === 'home' || r.name === 'words' || r.name === 'shadow' || (r.name === 'read' && !r.arg)) render();
 });
+
+/* A new version of the app: the service worker takes over, and the app reloads the next time it comes back. */
+let swUpdated = false;
+if ('serviceWorker' in navigator) {
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) swUpdated = true; });
+}
 
 /* ---------- opening the right tab from a notification ---------- */
 /** The service worker leaves a note with the page a tapped notification should open (see sw.js). */
@@ -1128,10 +1256,12 @@ if ('serviceWorker' in navigator) {
   applyTheme();
   initEditor();
   initBulk();
-  try { await reload(); await dedupeWords(); await addJapaneseFromStarter(); } catch (e) { toast('Could not open local storage: ' + e.message, 'err'); }
-  KDB.setKV('newPerDay', settings.newPerDay).catch(() => {});
+  try { await reload(); await loadSyncState(); await dedupeWords(); } catch (e) { toast('Could not open local storage: ' + e.message, 'err'); }
+  saveSettings(); // also gives the service worker the server address
   setSyncState(settings.workerUrl ? (settings.lastSync ? 'ok' : 'off') : 'off');
   if (!(await applyPendingOpen())) render();
+  // after the first screen is up: may download the starter deck
+  addJapaneseFromStarter().then((n) => n && refreshCardViews()).catch(() => {});
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
     navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW registration failed', e));
   }
@@ -1139,9 +1269,9 @@ if ('serviceWorker' in navigator) {
   if (settings.workerUrl) {
     syncNow(true)
       .then(() => loadLessonCfg().catch(() => {}))
-      .then(() => { fillUpcoming(); if (route().name === 'home') render(); });
+      .then(() => { fillUpcoming(); if (route().name === 'home' && !session) render(); });
   }
   if (settings.autoLevel && settings.autoLevel !== 'off') {
-    loadList(settings.autoLevel).then(() => { if (['home', 'words'].includes(route().name) && !session) render(); }).catch(() => {});
+    loadList(settings.autoLevel).then(refreshCardViews).catch(() => {});
   }
 })();

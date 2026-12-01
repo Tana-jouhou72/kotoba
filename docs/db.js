@@ -31,13 +31,15 @@
     return wrap(db.transaction('cards').objectStore('cards').getAll());
   }
 
-  async function putMany(cards) {
-    if (!cards.length) return;
+  /** Saves cards, plus optional kv entries in the same transaction (so both are saved, or neither). */
+  async function putMany(cards, kv = null) {
+    if (!cards.length && !kv) return;
     const db = await open();
     return new Promise((resolve, reject) => {
-      const tx = db.transaction('cards', 'readwrite');
+      const tx = db.transaction(['cards', 'kv'], 'readwrite');
       const store = tx.objectStore('cards');
       for (const c of cards) store.put(c);
+      if (kv) for (const [k, v] of Object.entries(kv)) tx.objectStore('kv').put(v, k);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
