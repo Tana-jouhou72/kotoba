@@ -78,4 +78,7 @@ About 25 minutes, all free.
 - Fonts: Noto Serif JP, Zen Kaku Gothic New and Noto Sans Khmer from Google Fonts.
 - Built with help from Claude.
 
+## How I built this
+I designed the app and wrote the prompts, and built the code with Claude as a coding assistant, iterating until it worked. This project taught me how to turn an LLM API into a working product.
+
 <div align="center"><sub>頑張って！ 一日一歩。</sub></div>
