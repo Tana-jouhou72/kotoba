@@ -1,5 +1,6 @@
 <div align="center">
-
+<p><a href="README.md">English</a> | <b>日本語</b></p>
+    
 <img src="docs/icons/icon-192.png" width="96" alt="Kotoba アイコン" />
 
 # Kotoba 言葉
