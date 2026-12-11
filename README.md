@@ -1,5 +1,5 @@
 <div align="center">
-**English** | [日本語](README.ja.md)
+<p><b>English</b> | <a href="README.ja.md">日本語</a></p>
 
 <img src="docs/icons/icon-192.png" width="96" alt="Kotoba icon" />
 
