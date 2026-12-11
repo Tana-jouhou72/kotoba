@@ -7,6 +7,7 @@
 **A small, free Japanese study app: flashcards, daily reading, and shadowing.**
 
 Works on Android, iPhone and PC · installable · works offline · no ads, no accounts
+**English** | [日本語](README.ja.md)
 
 [**Open the app →**](https://tana-jouhou72.github.io/kotoba/)
 
