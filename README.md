@@ -1,11 +1,11 @@
 <div align="center">
+**English** | [日本語](README.ja.md)
 
 <img src="docs/icons/icon-192.png" width="96" alt="Kotoba icon" />
 
 # Kotoba 言葉
 
 **A small, free Japanese study app: flashcards, daily reading, and shadowing.**
-****English** | [日本語](README.ja.md)**
 
 Works on Android, iPhone and PC · installable · works offline · no ads, no accounts
 
